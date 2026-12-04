@@ -1,8 +1,73 @@
+const OpenAI = require("openai");
 const History = require("../models/History");
+
 const {
   checkCredits,
   useCreditsForTool,
 } = require("../utils/creditService");
+
+// ============================================================
+// GROQ CONFIGURATION
+// ============================================================
+
+const groq = new OpenAI({
+  apiKey: process.env.GROQ_API_KEY,
+  baseURL: "https://api.groq.com/openai/v1",
+});
+
+const MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-20b";
+
+// Common AI generation function
+const generateAIResponse = async (systemPrompt, userPrompt, maxTokens = 2048) => {
+  const completion = await groq.chat.completions.create({
+    model: MODEL,
+    messages: [
+      {
+        role: "system",
+        content: systemPrompt,
+      },
+      {
+        role: "user",
+        content: userPrompt,
+      },
+    ],
+    max_completion_tokens: maxTokens,
+  });
+
+  const output = completion.choices?.[0]?.message?.content;
+
+  if (!output || !output.trim()) {
+    throw new Error("AI did not return a response");
+  }
+
+  return output.trim();
+};
+
+// Common error handler
+const handleAIError = (res, error, feature) => {
+  console.error(`${feature} Error:`, error);
+
+  const message = error.message || "AI generation failed";
+
+  const isCreditError =
+    error.code === "INSUFFICIENT_CREDITS" ||
+    message.toLowerCase().includes("credit");
+
+  const status = isCreditError
+    ? 402
+    : error.status === 429
+      ? 429
+      : 502;
+
+  return res.status(status).json({
+    success: false,
+    message: isCreditError
+      ? message
+      : status === 429
+        ? "AI usage limit reached. Please try again later."
+        : "AI service is temporarily unavailable. Please try again.",
+  });
+};
 
 // ============================================================
 // CHAT AI
@@ -13,204 +78,101 @@ const chatWithAI = async (req, res) => {
   try {
     const { message } = req.body;
 
-    if (!message || !message.trim()) {
+    if (!message || typeof message !== "string" || !message.trim()) {
       return res.status(400).json({
         success: false,
         message: "Please enter a message",
       });
     }
 
-    // Check credits BEFORE AI generation
-    try {
-      await checkCredits(req.user._id, "chat");
-    } catch (creditError) {
-      return res.status(402).json({
-        success: false,
-        message: creditError.message,
-      });
-    }
+    await checkCredits(req.user._id, "chat");
 
-    const response = await fetch(
-      `${process.env.OLLAMA_URL}/api/generate`,
-      {
-        method: "POST",
-
-        headers: {
-          "Content-Type": "application/json",
-        },
-
-        body: JSON.stringify({
-          model: process.env.OLLAMA_MODEL,
-          prompt: message,
-          stream: false,
-        }),
-      }
+    const output = await generateAIResponse(
+      "You are Nova AI, a helpful and intelligent AI assistant. Give accurate, clear and useful answers.",
+      message.trim(),
+      2048
     );
 
-    if (!response.ok) {
-      const errorText = await response.text();
-
-      console.error("Ollama error:", errorText);
-
-      return res.status(500).json({
-        success: false,
-        message: "Ollama AI request failed",
-      });
-    }
-
-    const data = await response.json();
-    const output = data.response;
-
-    if (!output) {
-      return res.status(500).json({
-        success: false,
-        message: "AI did not return a response",
-      });
-    }
-
-    // Deduct AFTER successful generation
-    try {
-      await useCreditsForTool(
-        req.user._id,
-        "chat"
-      );
-    } catch (creditError) {
-      return res.status(402).json({
-        success: false,
-        message: creditError.message,
-      });
-    }
+    await useCreditsForTool(req.user._id, "chat");
 
     const history = await History.create({
       user: req.user._id,
       tool: "chat",
-      input: message,
-      output: output,
+      input: message.trim(),
+      output,
     });
 
     return res.status(200).json({
       success: true,
-      output: output,
+      output,
       historyId: history._id,
     });
-
   } catch (error) {
-    console.error("AI Chat Error:", error);
-
-    return res.status(500).json({
-      success: false,
-      message:
-        error.message ||
-        "Failed to generate AI response",
-    });
+    return handleAIError(res, error, "AI Chat");
   }
 };
 
-
 // ============================================================
-// IMAGE GENERATOR
+// IMAGE GENERATOR - CLOUDFLARE WORKERS AI
 // Cost: 5 credits
 // ============================================================
 
 const generateImage = async (req, res) => {
   try {
-    const {
-      prompt,
-      negativePrompt,
-      width,
-      height,
-    } = req.body;
+    const { prompt } = req.body;
 
-    if (!prompt || !prompt.trim()) {
+    if (!prompt || typeof prompt !== "string" || !prompt.trim()) {
       return res.status(400).json({
         success: false,
         message: "Please enter an image description",
       });
     }
 
-    if (!process.env.HF_TOKEN) {
+    const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
+    const apiToken = process.env.CLOUDFLARE_API_TOKEN;
+
+    if (!accountId || !apiToken) {
       return res.status(500).json({
         success: false,
-        message: "Hugging Face token is not configured",
+        message: "Cloudflare credentials are not configured",
       });
     }
 
-    // ========================================================
-    // CHECK 5 CREDITS BEFORE GENERATING IMAGE
-    // ========================================================
+    await checkCredits(req.user._id, "image");
 
-    try {
-      await checkCredits(
-        req.user._id,
-        "image"
-      );
-    } catch (creditError) {
-      console.log(
-        "Image blocked:",
-        creditError.message
-      );
+    console.log("Generating image using Cloudflare Workers AI...");
 
-      return res.status(402).json({
+    const response = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/@cf/black-forest-labs/flux-1-schnell`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          prompt: prompt.trim(),
+          steps: 4,
+        }),
+      }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok || !data.success || !data.result?.image) {
+      console.error("Cloudflare Image Error:", data.errors || data);
+
+      return res.status(502).json({
         success: false,
         message:
-          creditError.message ||
-          "Insufficient credits",
+          data.errors?.[0]?.message ||
+          "Cloudflare image generation failed",
       });
     }
 
-    // ========================================================
-    // GENERATE IMAGE
-    // ========================================================
+    const base64Image = `data:image/jpeg;base64,${data.result.image}`;
 
-    const { InferenceClient } = await import(
-      "@huggingface/inference"
-    );
-
-    const client = new InferenceClient(
-      process.env.HF_TOKEN
-    );
-
-    console.log(
-      "Generating image for user:",
-      req.user._id
-    );
-
-    const imageBlob = await client.textToImage({
-      model: "black-forest-labs/FLUX.1-schnell",
-      inputs: prompt.trim(),
-
-      width: Number(width) || 512,
-      height: Number(height) || 512,
-    });
-
-    const buffer = Buffer.from(
-      await imageBlob.arrayBuffer()
-    );
-
-    const base64Image =
-      `data:image/png;base64,${buffer.toString("base64")}`;
-
-    // ========================================================
-    // DEDUCT 5 CREDITS AFTER SUCCESSFUL GENERATION
-    // ========================================================
-
-    try {
-      await useCreditsForTool(
-        req.user._id,
-        "image"
-      );
-    } catch (creditError) {
-      return res.status(402).json({
-        success: false,
-        message:
-          creditError.message ||
-          "Insufficient credits",
-      });
-    }
-
-    // ========================================================
-    // SAVE HISTORY
-    // ========================================================
+    await useCreditsForTool(req.user._id, "image");
 
     const history = await History.create({
       user: req.user._id,
@@ -219,27 +181,18 @@ const generateImage = async (req, res) => {
       output: base64Image,
     });
 
+    console.log("Image generated successfully!");
+
     return res.status(200).json({
       success: true,
+      message: "Image generated successfully",
       image: base64Image,
       historyId: history._id,
     });
-
   } catch (error) {
-    console.error(
-      "Image Generation Error:",
-      error
-    );
-
-    return res.status(500).json({
-      success: false,
-      message:
-        error.message ||
-        "Failed to generate image",
-    });
+    return handleAIError(res, error, "Image Generation");
   }
 };
-
 
 // ============================================================
 // CODE GENERATOR
@@ -250,127 +203,49 @@ const generateCode = async (req, res) => {
   try {
     const { prompt, language } = req.body;
 
-    if (!prompt || !prompt.trim()) {
+    if (!prompt || typeof prompt !== "string" || !prompt.trim()) {
       return res.status(400).json({
         success: false,
-        message:
-          "Please describe the code you want",
+        message: "Please describe the code you want",
       });
     }
 
-    try {
-      await checkCredits(
-        req.user._id,
-        "code"
-      );
-    } catch (creditError) {
-      return res.status(402).json({
-        success: false,
-        message: creditError.message,
-      });
-    }
+    await checkCredits(req.user._id, "code");
 
-    const selectedLanguage =
-      language || "javascript";
+    const selectedLanguage = language || "javascript";
 
-    const codePrompt = `
-You are an expert software developer.
+    const output = await generateAIResponse(
+      `You are an expert software developer specializing in ${selectedLanguage}. Generate clean, correct and production-quality code.`,
+      `Generate complete ${selectedLanguage} code for this request:
 
-Generate clean, correct, production-quality ${selectedLanguage} code.
-
-User request:
 ${prompt.trim()}
 
 Requirements:
 - Return only the code.
 - Do not add explanations.
 - Do not use Markdown code fences.
-- Make the code complete and runnable.
-`;
-
-    const response = await fetch(
-      `${process.env.OLLAMA_URL}/api/generate`,
-      {
-        method: "POST",
-
-        headers: {
-          "Content-Type": "application/json",
-        },
-
-        body: JSON.stringify({
-          model: process.env.OLLAMA_MODEL,
-          prompt: codePrompt,
-          stream: false,
-        }),
-      }
+- Make the code complete and runnable.`,
+      4096
     );
 
-    if (!response.ok) {
-      const errorText = await response.text();
-
-      console.error(
-        "Ollama Code Error:",
-        errorText
-      );
-
-      return res.status(500).json({
-        success: false,
-        message:
-          "Ollama code generation failed",
-      });
-    }
-
-    const data = await response.json();
-    const output = data.response;
-
-    if (!output) {
-      return res.status(500).json({
-        success: false,
-        message:
-          "AI did not return generated code",
-      });
-    }
-
-    try {
-      await useCreditsForTool(
-        req.user._id,
-        "code"
-      );
-    } catch (creditError) {
-      return res.status(402).json({
-        success: false,
-        message: creditError.message,
-      });
-    }
+    await useCreditsForTool(req.user._id, "code");
 
     const history = await History.create({
       user: req.user._id,
       tool: "code",
       input: prompt.trim(),
-      output: output.trim(),
+      output,
     });
 
     return res.status(200).json({
       success: true,
-      output: output.trim(),
+      output,
       historyId: history._id,
     });
-
   } catch (error) {
-    console.error(
-      "Code Generation Error:",
-      error
-    );
-
-    return res.status(500).json({
-      success: false,
-      message:
-        error.message ||
-        "Failed to generate code",
-    });
+    return handleAIError(res, error, "Code Generation");
   }
 };
-
 
 // ============================================================
 // EMAIL GENERATOR
@@ -379,37 +254,18 @@ Requirements:
 
 const generateEmail = async (req, res) => {
   try {
-    const {
-      prompt,
-      tone,
-      recipient,
-    } = req.body;
+    const { prompt, tone, recipient } = req.body;
 
-    if (!prompt || !prompt.trim()) {
+    if (!prompt || typeof prompt !== "string" || !prompt.trim()) {
       return res.status(400).json({
         success: false,
-        message:
-          "Please describe the email you want",
+        message: "Please describe the email you want",
       });
     }
 
-    try {
-      await checkCredits(
-        req.user._id,
-        "email"
-      );
-    } catch (creditError) {
-      return res.status(402).json({
-        success: false,
-        message: creditError.message,
-      });
-    }
+    await checkCredits(req.user._id, "email");
 
     const emailPrompt = `
-You are a professional email writing assistant.
-
-Write a complete professional email based on the information below.
-
 Purpose:
 ${prompt.trim()}
 
@@ -428,82 +284,30 @@ Requirements:
 - Return only the email.
 `;
 
-    const response = await fetch(
-      `${process.env.OLLAMA_URL}/api/generate`,
-      {
-        method: "POST",
-
-        headers: {
-          "Content-Type": "application/json",
-        },
-
-        body: JSON.stringify({
-          model: process.env.OLLAMA_MODEL,
-          prompt: emailPrompt,
-          stream: false,
-        }),
-      }
+    const output = await generateAIResponse(
+      "You are a professional email writing assistant. Write polished, natural and grammatically correct emails.",
+      emailPrompt,
+      2048
     );
 
-    if (!response.ok) {
-      return res.status(500).json({
-        success: false,
-        message:
-          "Ollama email generation failed",
-      });
-    }
-
-    const data = await response.json();
-    const output = data.response;
-
-    if (!output) {
-      return res.status(500).json({
-        success: false,
-        message:
-          "AI did not return an email",
-      });
-    }
-
-    try {
-      await useCreditsForTool(
-        req.user._id,
-        "email"
-      );
-    } catch (creditError) {
-      return res.status(402).json({
-        success: false,
-        message: creditError.message,
-      });
-    }
+    await useCreditsForTool(req.user._id, "email");
 
     const history = await History.create({
       user: req.user._id,
       tool: "email",
       input: prompt.trim(),
-      output: output.trim(),
+      output,
     });
 
     return res.status(200).json({
       success: true,
-      output: output.trim(),
+      output,
       historyId: history._id,
     });
-
   } catch (error) {
-    console.error(
-      "Email Generation Error:",
-      error
-    );
-
-    return res.status(500).json({
-      success: false,
-      message:
-        error.message ||
-        "Failed to generate email",
-    });
+    return handleAIError(res, error, "Email Generation");
   }
 };
-
 
 // ============================================================
 // BLOG GENERATOR
@@ -512,132 +316,63 @@ Requirements:
 
 const generateBlog = async (req, res) => {
   try {
-    const {
-      topic,
-      tone,
-      length,
-    } = req.body;
+    const { topic, tone, length } = req.body;
 
-    if (!topic || !topic.trim()) {
+    if (!topic || typeof topic !== "string" || !topic.trim()) {
       return res.status(400).json({
         success: false,
-        message:
-          "Please enter a blog topic",
+        message: "Please enter a blog topic",
       });
     }
 
-    try {
-      await checkCredits(
-        req.user._id,
-        "blog"
-      );
-    } catch (creditError) {
-      return res.status(402).json({
-        success: false,
-        message: creditError.message,
-      });
-    }
+    await checkCredits(req.user._id, "blog");
 
     const blogPrompt = `
-You are an expert blog writer.
-
 Write a high-quality blog article about:
 
 ${topic.trim()}
 
 Tone:
-${tone || "professional"}
+${tone || "Professional"}
 
 Length:
-${length || "medium"}
+${length || "Medium"}
 
 Requirements:
 - Create an attractive title.
 - Use clear headings and subheadings.
 - Make the content informative and engaging.
-- Use paragraphs that are easy to read.
+- Use readable paragraphs.
 - Include an introduction.
 - Include a conclusion.
 - Do not explain your process.
 - Return only the blog article.
 `;
 
-    const response = await fetch(
-      `${process.env.OLLAMA_URL}/api/generate`,
-      {
-        method: "POST",
-
-        headers: {
-          "Content-Type": "application/json",
-        },
-
-        body: JSON.stringify({
-          model: process.env.OLLAMA_MODEL,
-          prompt: blogPrompt,
-          stream: false,
-        }),
-      }
+    const output = await generateAIResponse(
+      "You are an expert blog writer and content strategist.",
+      blogPrompt,
+      4096
     );
 
-    if (!response.ok) {
-      return res.status(500).json({
-        success: false,
-        message:
-          "Ollama blog generation failed",
-      });
-    }
-
-    const data = await response.json();
-    const output = data.response;
-
-    if (!output) {
-      return res.status(500).json({
-        success: false,
-        message:
-          "AI did not return a blog",
-      });
-    }
-
-    try {
-      await useCreditsForTool(
-        req.user._id,
-        "blog"
-      );
-    } catch (creditError) {
-      return res.status(402).json({
-        success: false,
-        message: creditError.message,
-      });
-    }
+    await useCreditsForTool(req.user._id, "blog");
 
     const history = await History.create({
       user: req.user._id,
       tool: "blog",
       input: topic.trim(),
-      output: output.trim(),
+      output,
     });
 
     return res.status(200).json({
       success: true,
-      output: output.trim(),
+      output,
       historyId: history._id,
     });
-
   } catch (error) {
-    console.error(
-      "Blog Generation Error:",
-      error
-    );
-
-    return res.status(500).json({
-      success: false,
-      message:
-        error.message ||
-        "Failed to generate blog",
-    });
+    return handleAIError(res, error, "Blog Generation");
   }
 };
-
 
 // ============================================================
 // SUMMARIZER
@@ -648,33 +383,19 @@ const summarizeText = async (req, res) => {
   try {
     const { text, length } = req.body;
 
-    if (!text || !text.trim()) {
+    if (!text || typeof text !== "string" || !text.trim()) {
       return res.status(400).json({
         success: false,
-        message:
-          "Please enter text to summarize",
+        message: "Please enter text to summarize",
       });
     }
 
-    try {
-      await checkCredits(
-        req.user._id,
-        "summarizer"
-      );
-    } catch (creditError) {
-      return res.status(402).json({
-        success: false,
-        message: creditError.message,
-      });
-    }
+    await checkCredits(req.user._id, "summarizer");
 
-    const summaryLength =
-      length || "medium";
+    const summaryLength = length || "medium";
 
     const summarizePrompt = `
-You are an AI summarization tool.
-
-Read the following text and extract ONLY its most important information.
+Read the following text and extract its most important information.
 
 TEXT:
 
@@ -683,8 +404,8 @@ ${text.trim()}
 Create a concise summary.
 
 STRICT RULES:
-- Never reproduce the original paragraph.
-- Do not repeat sentences from the input.
+- Never reproduce the original paragraph unnecessarily.
+- Do not repeat entire sentences from the input.
 - Remove unnecessary details.
 - Keep the central ideas.
 - Do not invent facts.
@@ -701,87 +422,30 @@ ${summaryLength}
 SUMMARY:
 `;
 
-    const response = await fetch(
-      `${process.env.OLLAMA_URL}/api/generate`,
-      {
-        method: "POST",
-
-        headers: {
-          "Content-Type": "application/json",
-        },
-
-        body: JSON.stringify({
-          model: process.env.OLLAMA_MODEL,
-          prompt: summarizePrompt,
-          stream: false,
-
-          options: {
-            temperature: 0.2,
-            num_predict: 300,
-          },
-        }),
-      }
+    const output = await generateAIResponse(
+      "You are an accurate AI summarization assistant. Preserve the original meaning and never invent information.",
+      summarizePrompt,
+      1024
     );
 
-    if (!response.ok) {
-      return res.status(500).json({
-        success: false,
-        message:
-          "Ollama summarization failed",
-      });
-    }
-
-    const data = await response.json();
-    const output = data.response;
-
-    if (!output) {
-      return res.status(500).json({
-        success: false,
-        message:
-          "AI did not return a summary",
-      });
-    }
-
-    try {
-      await useCreditsForTool(
-        req.user._id,
-        "summarizer"
-      );
-    } catch (creditError) {
-      return res.status(402).json({
-        success: false,
-        message: creditError.message,
-      });
-    }
+    await useCreditsForTool(req.user._id, "summarizer");
 
     const history = await History.create({
       user: req.user._id,
       tool: "summarizer",
       input: text.trim(),
-      output: output.trim(),
+      output,
     });
 
     return res.status(200).json({
       success: true,
-      output: output.trim(),
+      output,
       historyId: history._id,
     });
-
   } catch (error) {
-    console.error(
-      "Summarizer Error:",
-      error
-    );
-
-    return res.status(500).json({
-      success: false,
-      message:
-        error.message ||
-        "Failed to summarize text",
-    });
+    return handleAIError(res, error, "Summarizer");
   }
 };
-
 
 // ============================================================
 // EXPORTS

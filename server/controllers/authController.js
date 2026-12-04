@@ -1,20 +1,21 @@
 const bcrypt = require("bcryptjs");
-
 const User = require("../models/User");
-
 const generateToken = require("../utils/generateToken");
-
 
 // ========================================
 // REGISTER
 // ========================================
 
 const register = async (req, res) => {
+  console.time("SIGNUP TOTAL");
+
   try {
     const { name, email, password } = req.body;
 
     // Validate fields
     if (!name || !email || !password) {
+      console.timeEnd("SIGNUP TOTAL");
+
       return res.status(400).json({
         success: false,
         message: "Name, email and password are required",
@@ -23,6 +24,8 @@ const register = async (req, res) => {
 
     // Validate password length
     if (password.length < 6) {
+      console.timeEnd("SIGNUP TOTAL");
+
       return res.status(400).json({
         success: false,
         message: "Password must contain at least 6 characters",
@@ -30,11 +33,17 @@ const register = async (req, res) => {
     }
 
     // Check existing user
+    console.time("USER LOOKUP");
+
     const existingUser = await User.findOne({
       email: email.toLowerCase(),
     });
 
+    console.timeEnd("USER LOOKUP");
+
     if (existingUser) {
+      console.timeEnd("SIGNUP TOTAL");
+
       return res.status(409).json({
         success: false,
         message: "An account with this email already exists",
@@ -42,19 +51,29 @@ const register = async (req, res) => {
     }
 
     // Hash password
+    console.time("PASSWORD HASH");
+
     const hashedPassword = await bcrypt.hash(password, 12);
 
+    console.timeEnd("PASSWORD HASH");
+
     // Create user
+    console.time("USER CREATE");
+
     const user = await User.create({
       name,
       email: email.toLowerCase(),
       password: hashedPassword,
     });
 
+    console.timeEnd("USER CREATE");
+
     // Generate JWT
     const token = generateToken(user._id);
 
-    res.status(201).json({
+    console.timeEnd("SIGNUP TOTAL");
+
+    return res.status(201).json({
       success: true,
       message: "Account created successfully",
       token,
@@ -68,10 +87,13 @@ const register = async (req, res) => {
         role: user.role,
       },
     });
+
   } catch (error) {
+    console.timeEnd("SIGNUP TOTAL");
+
     console.error("Register error:", error);
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: "Server error during registration",
     });
@@ -87,7 +109,6 @@ const login = async (req, res) => {
   try {
     const { email, password } = req.body;
 
-    // Validate fields
     if (!email || !password) {
       return res.status(400).json({
         success: false,
@@ -95,7 +116,6 @@ const login = async (req, res) => {
       });
     }
 
-    // Find user
     const user = await User.findOne({
       email: email.toLowerCase(),
     });
@@ -107,7 +127,6 @@ const login = async (req, res) => {
       });
     }
 
-    // Compare password
     const passwordMatch = await bcrypt.compare(
       password,
       user.password
@@ -120,10 +139,9 @@ const login = async (req, res) => {
       });
     }
 
-    // Generate JWT
     const token = generateToken(user._id);
 
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
       message: "Login successful",
       token,
@@ -137,10 +155,11 @@ const login = async (req, res) => {
         role: user.role,
       },
     });
+
   } catch (error) {
     console.error("Login error:", error);
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: "Server error during login",
     });
@@ -154,7 +173,7 @@ const login = async (req, res) => {
 
 const getMe = async (req, res) => {
   try {
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
 
       user: {
@@ -166,14 +185,21 @@ const getMe = async (req, res) => {
         role: req.user.role,
       },
     });
+
   } catch (error) {
-    res.status(500).json({
+    console.error("Get user error:", error);
+
+    return res.status(500).json({
       success: false,
       message: "Unable to get user",
     });
   }
 };
 
+
+// ========================================
+// EXPORTS
+// ========================================
 
 module.exports = {
   register,
